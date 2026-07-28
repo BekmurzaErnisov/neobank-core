@@ -1,0 +1,12 @@
+# Игнорируем зависимости
+**/node_modules
+**/dist
+**/.vite
+
+# Никогда не пушим пароли!
+**/.env
+**/.env.development
+**/.env.production
+
+# Системные файлы Mac
+.DS_Store

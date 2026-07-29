@@ -5,6 +5,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Transaction } from './entities/transaction.entity';
 import { DataSource, Repository } from 'typeorm';
 import { Account } from '../accounts/entities/account.entity';
+import { NotificationsService } from '../notifications/notifications.service';
 
 @Injectable()
 export class TransactionsService {
@@ -14,8 +15,8 @@ export class TransactionsService {
 
     @InjectRepository(Account)
     private readonly accountRepository: Repository<Account>,
-
     private readonly dataSource: DataSource,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   async transfer(createTransactionDto: CreateTransactionDto, userId: string): Promise<Transaction> {
@@ -69,7 +70,20 @@ export class TransactionsService {
         amount: amount,
       })
 
-      return manager.save(Transaction, transactionRecord)
+      const savedTransaction = await manager.save(Transaction, transactionRecord)
+
+      this.notificationsService.sendEmail(
+        'sender@bank.kg',
+        'Списание средств',
+        `С вашего счета спсано ${amount} сомов.`
+      )
+
+      this.notificationsService.sendSms(
+        '+996555112233',
+        `Neobank: Вам поступил перевод на сумму ${amount} сомов.`
+      )
+
+      return savedTransaction
     })
   }
 

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuthStore } from '../store/authStore';
 import api from '../api/axios';
+import { getErrorMessage } from '../api/getErrorMessage';
 import { Wallet } from 'lucide-react';
 
 export default function Login() {
@@ -24,8 +25,8 @@ export default function Login() {
       setAuth(response.data.user, response.data.accessToken)
 
       navigate('/dashboard')
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Произошла ошибка при входе')
+    } catch (err) {
+      setError(getErrorMessage(err, 'Произошла ошибка при входе'))
     } finally {
       setLoading(false)
     }

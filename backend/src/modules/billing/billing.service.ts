@@ -1,4 +1,10 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { fromTiyins, toTiyins } from '../../common/money';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { Provider } from './entities/provaider.entity';
@@ -9,23 +15,26 @@ import { PayBillDto } from './dto/pay-bill.dto';
 
 @Injectable()
 export class BillingService {
-  constructor (
+  constructor(
     @InjectRepository(Provider)
     private readonly providerRepository: Repository<Provider>,
     @InjectRepository(Subscriber)
     private readonly subscriberRepository: Repository<Subscriber>,
     @InjectRepository(Account)
     private readonly accountRepository: Repository<Account>,
-    private readonly dataSource: DataSource
+    private readonly dataSource: DataSource,
   ) {}
 
-    async onModuleInit() {
+  async onModuleInit() {
     const providersCount = await this.providerRepository.count();
     if (providersCount === 0) {
       const savedProviders = await this.providerRepository.save([
         this.providerRepository.create({ name: 'MegaCom', category: 'mobile' }),
         this.providerRepository.create({ name: 'Aknet', category: 'internet' }),
-        this.providerRepository.create({ name: 'Северэлектро', category: 'utilities' }),
+        this.providerRepository.create({
+          name: 'Северэлектро',
+          category: 'utilities',
+        }),
       ]);
 
       const megacom = savedProviders[0];
@@ -58,61 +67,76 @@ export class BillingService {
     }
   }
 
-
   async getProviders(): Promise<Provider[]> {
-    return this.providerRepository.find()
+    return this.providerRepository.find();
   }
 
   async checkSubscriber(checkDto: CheckSubscribeDto): Promise<Subscriber> {
-    const { providerId, accountNumber } = checkDto
+    const { providerId, accountNumber } = checkDto;
     const subscribe = await this.subscriberRepository.findOne({
       where: { providerId, accountNumber },
-    })
+    });
 
-    if(!subscribe) {
-      throw new NotFoundException('Лицевой счет или абонет не нейден')
+    if (!subscribe) {
+      throw new NotFoundException('Лицевой счет или абонент не найден');
     }
-    return subscribe
+    return subscribe;
   }
 
-  async payBill(payDto: PayBillDto, userId: string): Promise<any> {
-    const { subscriberId, senderAccountId, amount } = payDto
-    const payAmount = parseFloat(amount)
+  async payBill(payDto: PayBillDto, userId: string) {
+    const { subscriberId, senderAccountId, amount } = payDto;
+    const payTiyins = toTiyins(amount);
 
-    if (payAmount <= 0) {
+    if (payTiyins <= 0) {
       throw new BadRequestException('Сумма платежа должна быть больше нуля');
     }
 
     return this.dataSource.transaction(async (manager) => {
-      const account = await manager.findOne(Account, { where: { id: senderAccountId } })
+      // Блокируем счёт и абонента, чтобы два одновременных платежа
+      // не прочитали один и тот же баланс (та же логика, что в переводах)
+      const account = await manager.findOne(Account, {
+        where: { id: senderAccountId },
+        lock: { mode: 'pessimistic_write' },
+      });
       if (!account) throw new NotFoundException('Счет списания не найден');
-      if (account.userId !== userId) throw new BadRequestException('Вы не можете использовать чужуй счет');
-
-      const currentBalance = parseFloat(account.balance)
-      if (currentBalance < payAmount) {
-        throw new BadRequestException('Недостаточно средств на счете для оплаты услуг');
+      if (account.userId !== userId) {
+        throw new ForbiddenException('Вы не можете использовать чужой счет');
       }
 
-      const subscriber = await manager.findOne(Subscriber, { where: { id: subscriberId } })
-      if (!subscriber) throw new NotFoundException('Абонент для проведения платежа не найден');
+      const subscriber = await manager.findOne(Subscriber, {
+        where: { id: subscriberId },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!subscriber)
+        throw new NotFoundException('Абонент для проведения платежа не найден');
 
-      const currentDebt = parseFloat(subscriber.debt)
-      const newBalance = (currentBalance - payAmount).toFixed(2)
-      const newDebt = (currentDebt - payAmount).toFixed(2)
+      const balance = toTiyins(account.balance);
+      const debt = toTiyins(subscriber.debt);
 
-      account.balance = newBalance
-      subscriber.debt = newDebt
+      if (balance < payTiyins) {
+        throw new BadRequestException(
+          'Недостаточно средств на счете для оплаты услуг',
+        );
+      }
 
-      await manager.save(Account, account)
-      await manager.save(Subscriber, subscriber)
+      // Без этой проверки долг уходил в минус
+      if (payTiyins > debt) {
+        throw new BadRequestException('Сумма платежа больше задолженности');
+      }
+
+      account.balance = fromTiyins(balance - payTiyins);
+      subscriber.debt = fromTiyins(debt - payTiyins);
+
+      await manager.save(Account, account);
+      await manager.save(Subscriber, subscriber);
 
       return {
         message: 'Платеж успешно проведен',
-        amount: payAmount.toFixed(2),
+        amount: fromTiyins(payTiyins),
         currency: account.currency,
-        remainingDebt: newDebt,
+        remainingDebt: subscriber.debt,
         accountNumber: subscriber.accountNumber,
-      }
-    })
+      };
+    });
   }
 }

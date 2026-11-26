@@ -1,98 +1,170 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { CreateTransactionDto } from './dto/create-transaction.dto';
-import { UpdateTransactionDto } from './dto/update-transaction.dto';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { DataSource, In, Repository } from 'typeorm';
+import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { Transaction } from './entities/transaction.entity';
-import { DataSource, Repository } from 'typeorm';
 import { Account } from '../accounts/entities/account.entity';
+import { User } from '../users/entities/user.entity';
 import { NotificationsService } from '../notifications/notifications.service';
+import { fromTiyins, toTiyins } from '../../common/money';
 
 @Injectable()
 export class TransactionsService {
   constructor(
     @InjectRepository(Transaction)
     private readonly transactionsRepository: Repository<Transaction>,
-
     @InjectRepository(Account)
     private readonly accountRepository: Repository<Account>,
     private readonly dataSource: DataSource,
     private readonly notificationsService: NotificationsService,
   ) {}
 
-  async transfer(createTransactionDto: CreateTransactionDto, userId: string): Promise<Transaction> {
-    const { senderAccountId, receiverAccountNumber, amount } = createTransactionDto
-    const transferAmount = parseFloat(amount)
+  async transfer(
+    dto: CreateTransactionDto,
+    userId: string,
+  ): Promise<Transaction> {
+    const { senderAccountId, receiverAccountNumber, amount } = dto;
+    const amountTiyins = toTiyins(amount);
 
-    if(transferAmount <= 0 ) {
-      throw new BadRequestException('Сумма перевода должна быть больше нуля')
-
+    if (amountTiyins <= 0) {
+      throw new BadRequestException('Сумма перевода должна быть больше нуля');
     }
 
-    return this.dataSource.transaction(async (manager) => {
-      const senderAccount = await manager.findOne(Account, { where: { id: senderAccountId } })
-      if(!senderAccount) {
-        throw new BadRequestException('Счет отправителя не найден')
-      }
+    const savedTransaction = await this.dataSource.transaction(
+      async (manager) => {
+        // Блокируем оба счёта одним запросом до конца транзакции (SELECT ... FOR UPDATE).
+        // Пока мы считаем баланс, параллельный перевод с этого же счёта будет ждать,
+        // поэтому одни и те же деньги нельзя списать дважды.
+        // Сортировка по id нужна, чтобы два встречных перевода блокировали счета
+        // в одинаковом порядке и не ждали друг друга вечно (deadlock).
+        const accounts = await manager.find(Account, {
+          where: [
+            { id: senderAccountId },
+            { accountNumber: receiverAccountNumber },
+          ],
+          order: { id: 'ASC' },
+          lock: { mode: 'pessimistic_write' },
+        });
 
-      if(senderAccount.userId !== userId) {
-        throw new BadRequestException('Вы не можете списывать средства с чужого счета')
-      }
+        const senderAccount = accounts.find(
+          (account) => account.id === senderAccountId,
+        );
+        const receiverAccount = accounts.find(
+          (account) => account.accountNumber === receiverAccountNumber,
+        );
 
-      const receiverAccount = await manager.findOne(Account, { where : { accountNumber: receiverAccountNumber } })
-      if(!receiverAccount) {
-        throw new NotFoundException('Счет получателя с таким номером не найден в банке')
-      }
+        if (!senderAccount) {
+          throw new NotFoundException('Счет отправителя не найден');
+        }
 
-      if (senderAccount.id === receiverAccount.id) {
-        throw new BadRequestException('Счет получателя с таким номером не найден в банке')
-      }
+        if (senderAccount.userId !== userId) {
+          throw new ForbiddenException(
+            'Вы не можете списывать средства с чужого счета',
+          );
+        }
 
-      if(senderAccount.currency !== receiverAccount.currency) {
-        throw new BadRequestException('Переводы между разными валютами временно недоступны')
-      }
+        if (!receiverAccount) {
+          throw new NotFoundException(
+            'Счет получателя с таким номером не найден в банке',
+          );
+        }
 
-      const currentSenderBalance = parseFloat(senderAccount.balance)
-      if (currentSenderBalance < transferAmount) {
-        throw new BadRequestException('Недостаточно средств на счете списания')
-      }
+        if (senderAccount.id === receiverAccount.id) {
+          throw new BadRequestException(
+            'Нельзя перевести деньги на тот же счет',
+          );
+        }
 
-      const newSenderBalance = (currentSenderBalance - transferAmount).toFixed(2)
-      const newReceiverBAlance = (parseFloat(receiverAccount.balance) + transferAmount).toFixed(2)
-      
-      senderAccount.balance = newSenderBalance
-      receiverAccount.balance = newReceiverBAlance
-      await manager.save(Account, senderAccount)
-      await manager.save(Account, receiverAccount)
+        if (senderAccount.currency !== receiverAccount.currency) {
+          throw new BadRequestException(
+            'Переводы между разными валютами временно недоступны',
+          );
+        }
 
-      const transactionRecord = manager.create(Transaction, {
-        senderAccountId: senderAccount.id,
-        receiverAccountId: receiverAccount.id,
-        amount: amount,
-      })
+        const senderBalance = toTiyins(senderAccount.balance);
+        if (senderBalance < amountTiyins) {
+          throw new BadRequestException(
+            'Недостаточно средств на счете списания',
+          );
+        }
 
-      const savedTransaction = await manager.save(Transaction, transactionRecord)
+        senderAccount.balance = fromTiyins(senderBalance - amountTiyins);
+        receiverAccount.balance = fromTiyins(
+          toTiyins(receiverAccount.balance) + amountTiyins,
+        );
+        await manager.save(Account, [senderAccount, receiverAccount]);
 
-      this.notificationsService.sendEmail(
-        'sender@bank.kg',
-        'Списание средств',
-        `С вашего счета спсано ${amount} сомов.`
-      )
+        const transactionRecord = manager.create(Transaction, {
+          senderAccountId: senderAccount.id,
+          receiverAccountId: receiverAccount.id,
+          amount: fromTiyins(amountTiyins),
+        });
 
-      this.notificationsService.sendSms(
-        '+996555112233',
-        `Neobank: Вам поступил перевод на сумму ${amount} сомов.`
-      )
+        return manager.save(Transaction, transactionRecord);
+      },
+    );
 
-      return savedTransaction
-    })
+    // Уведомления отправляем только ПОСЛЕ успешного коммита.
+    // Если бы они были внутри транзакции и она откатилась,
+    // клиент получил бы письмо о переводе, которого не было.
+    await this.notifyParticipants(savedTransaction);
+
+    return savedTransaction;
   }
 
-    async findAllByUserId(userId: string): Promise<Transaction[]> {
-    // Просто находим все транзакции в базе данных. 
-    // На этапе MVP этого более чем достаточно для вывода ленты операций.
+  async findAllByUserId(userId: string): Promise<Transaction[]> {
+    // withDeleted: показываем и операции по закрытым (soft delete) счетам
+    const userAccounts = await this.accountRepository.find({
+      where: { userId },
+      withDeleted: true,
+    });
+    const accountIds = userAccounts.map((account) => account.id);
+
+    if (accountIds.length === 0) {
+      return [];
+    }
+
+    // Массив в where — это OR: пользователь либо отправитель, либо получатель
     return this.transactionsRepository.find({
-      order: { createdAt: 'DESC' }, // Сначала новые
+      where: [
+        { senderAccountId: In(accountIds) },
+        { receiverAccountId: In(accountIds) },
+      ],
+      order: { createdAt: 'DESC' },
     });
   }
 
+  private async notifyParticipants(transaction: Transaction) {
+    const sender = await this.findAccountOwner(transaction.senderAccountId);
+    const receiver = await this.findAccountOwner(transaction.receiverAccountId);
+
+    if (sender) {
+      await this.notificationsService.sendEmail(
+        sender.email,
+        'Списание средств',
+        `С вашего счета списано ${transaction.amount} сом.`,
+      );
+    }
+
+    if (receiver) {
+      await this.notificationsService.sendEmail(
+        receiver.email,
+        'Поступление средств',
+        `На ваш счет поступил перевод на сумму ${transaction.amount} сом.`,
+      );
+    }
+  }
+
+  private async findAccountOwner(accountId: string): Promise<User | null> {
+    const account = await this.accountRepository.findOne({
+      where: { id: accountId },
+      relations: { user: true },
+    });
+    return account ? account.user : null;
+  }
 }
